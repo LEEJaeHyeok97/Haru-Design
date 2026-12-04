@@ -293,6 +293,9 @@ async function adminEmail(req) {
   return (await u.json())?.email || null;
 }
 
+// 새단장 기간: 이 날짜(KST) 전까지는 매일 문제 메일을 보내지 않는다. app.js 의 MAINTENANCE_UNTIL 과 맞출 것.
+const PAUSE_UNTIL = '2026-12-25';
+
 export default async function handler(req, res) {
   if (!SERVICE_KEY) return res.status(503).json({ error: '메일 발송이 아직 설정되지 않았어요.' });
   try {
@@ -307,6 +310,7 @@ export default async function handler(req, res) {
 
     if (req.method === 'GET') {
       if (!CRON_SECRET || req.headers.authorization !== `Bearer ${CRON_SECRET}`) return res.status(401).json({ error: '권한이 없어요.' });
+      if (new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10) < PAUSE_UNTIL) return res.status(200).json({ status: 'paused', until: PAUSE_UNTIL });
       return await sendDaily(res);
     }
 

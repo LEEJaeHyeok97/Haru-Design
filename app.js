@@ -12,6 +12,13 @@ const CONFIG = {
 };
 const DEMO = !CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY;
 
+// 새단장 기간: 이 날짜(KST) 전까지는 안내 화면만 보여준다. 관리자는 주소 끝에 #admin 을 붙여 들어온다.
+// 일찍 열려면 빈 문자열로 바꾼다. api/newsletter.js 의 PAUSE_UNTIL 과 맞출 것.
+const MAINTENANCE_UNTIL = '2026-12-25';
+const MAINTENANCE = !!MAINTENANCE_UNTIL
+  && new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10) < MAINTENANCE_UNTIL
+  && location.hash !== '#admin';
+
 // 예전 주소(Netlify)로 들어온 사람에게 새 주소를 알린다. Vercel 미리보기와 로컬에서는 띄우지 않는다.
 const NEW_SITE = 'https://haru-design-nine.vercel.app';
 const MOVED = !/(\.vercel\.app|^localhost|^127\.0\.0\.1)$/.test(location.hostname);
@@ -4206,6 +4213,16 @@ if (topbar) new ResizeObserver(() => document.documentElement.style.setProperty(
 
 /* ---------- boot ---------- */
 (async function boot() {
+  if (MAINTENANCE) {
+    document.body.classList.add('maint');
+    const [, m, d] = MAINTENANCE_UNTIL.split('-').map(Number);
+    $('#main').innerHTML = `<section class="panel maint-card">
+      <div class="maint-icon" aria-hidden="true">🛠️</div>
+      <h2>하루설계가 새단장을 하고 있어요</h2>
+      <p class="hint">더 좋은 모습으로 ${m}월 ${d}일쯤 다시 열게요.<br>그동안은 문제 메일도 쉬어 가요.</p>
+    </section>`;
+    return;
+  }
   try {
     api = DEMO ? createDemoApi() : await createSupabaseApi(() => afterAuthChange());
     await refreshMe();
