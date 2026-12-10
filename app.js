@@ -4579,6 +4579,32 @@ function openNickname(onDone) {
   draw();
 }
 
+/* 학습 탭 신규 오픈 홍보. '다시 보지 않기'를 고르거나 학습을 시작하면 이 브라우저에선 다시 띄우지 않는다. */
+const LEARN_PROMO_KEY = 'harusolgye-learn-promo';
+const learnPromoOff = () => { try { return localStorage.getItem(LEARN_PROMO_KEY) === '1'; } catch { return false; } };
+const setLearnPromoOff = (on) => { try { if (on) localStorage.setItem(LEARN_PROMO_KEY, '1'); else localStorage.removeItem(LEARN_PROMO_KEY); } catch { /* 이번 방문 동안만 */ } };
+function openLearnPromo() {
+  if (learnPromoOff() || $('#layer').innerHTML) return;
+  const units = LEARN_UNITS.length;
+  $('#layer').innerHTML = `
+    <div class="overlay" data-act="close-layer">
+      <div class="modal promo-modal" role="dialog" aria-modal="true" aria-labelledby="promo-title">
+        <span class="chip promo-badge">NEW</span>
+        <h2 id="promo-title">학습 탭이 새로 열렸어요</h2>
+        <p class="info">매일 문제를 풀기 전에, 시스템 디자인을 차근차근 배워 보세요.</p>
+        <ul class="promo-list">
+          <li><b>${LESSONS.length}개 단원</b> · 설계 순서부터 사례 풀이까지 ${units}부로 나눴어요</li>
+          <li><b>퀴즈와 계산기</b> · 가용성, 다운타임, 서버 대수를 직접 계산해요</li>
+          <li><b>오늘 문제 과제</b> · 배운 걸 바로 답안에 써 봐요</li>
+        </ul>
+        <label class="promo-off"><input type="checkbox" id="promo-off"> 다시 보지 않기</label>
+        <div class="actions"><button class="btn ghost" type="button" data-act="close-layer">닫기</button><button class="btn primary" type="button" data-act="learn-promo-go">학습 시작하기</button></div>
+      </div>
+    </div>`;
+  $('#promo-off').addEventListener('change', (ev) => setLearnPromoOff(ev.target.checked));
+  $('#layer [data-act="learn-promo-go"]').focus();
+}
+
 /* 개발자 혼내러가기: 건의·문의·개선 의견을 남긴다. 닉네임 없이도 보낼 수 있다. */
 function openFeedback() {
   const layer = $('#layer');
@@ -4696,6 +4722,7 @@ document.addEventListener('click', async (ev) => {
   if (act === 'close-layer') { if (ev.target === el || el.tagName === 'BUTTON' || el.classList.contains('lightbox')) closeLayer(); return; }
   if (act === 'nickname') return openNickname();
   if (act === 'feedback') return openFeedback();
+  if (act === 'learn-promo-go') { setLearnPromoOff(true); closeLayer(); return go('learn'); }
   if (act === 'learn-open') return openLesson(el.dataset.id);
   if (act === 'learn-done') {
     const l = lessonById(state.lessonId);
@@ -5161,6 +5188,7 @@ if (topbar) new ResizeObserver(() => document.documentElement.style.setProperty(
       if (lessonById(id)) openLesson(id); else go('learn');
     }
     else await openToday();
+    if (hash !== 'admin' && !hash.startsWith('learn')) setTimeout(openLearnPromo, 600);
   } catch (e) {
     $('#main').innerHTML = `<section class="panel"><h2>앱을 시작하지 못했어요</h2><p class="hint">${esc(friendlyError(e))}</p><p class="hint">app.js 의 CONFIG(Supabase URL, anon key)와 schema.sql 실행 여부를 확인해 주세요.</p></section>`;
   }

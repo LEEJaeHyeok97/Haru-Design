@@ -87,6 +87,13 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .nav button[aria-current="page"] { background: var(--fill); color: var(--ink); }
 .nav .nav-feedback { color: var(--like); }
 .nav .nav-feedback:hover { background: var(--like-soft); }
+.promo-modal { width: min(420px, 100%); }
+.promo-badge { justify-self: start; background: var(--like-soft); color: var(--like); font-weight: 700; }
+.promo-modal h2 { font-size: 1.375rem; }
+.promo-list { margin: 0; padding: 14px 16px; list-style: none; display: grid; gap: 10px; background: var(--fill); border-radius: 16px; font-size: var(--text-sm); color: var(--ink-2); line-height: 1.5; }
+.promo-list b { color: var(--ink); }
+.promo-off { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-sm); color: var(--muted); cursor: pointer; justify-self: start; }
+.promo-off input { width: 16px; height: 16px; accent-color: var(--ink); margin: 0; }
 .fb-modal { width: min(460px, 100%); }
 .fb-modal textarea { min-height: 140px; }
 .fb-modal .seg { justify-self: start; }
