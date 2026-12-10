@@ -294,7 +294,7 @@ async function adminEmail(req) {
 }
 
 // 새단장 기간: 이 날짜(KST) 전까지는 매일 문제 메일을 보내지 않는다. app.js 의 MAINTENANCE_UNTIL 과 맞출 것.
-const PAUSE_UNTIL = '2026-12-25';
+const PAUSE_UNTIL = '';
 
 export default async function handler(req, res) {
   if (!SERVICE_KEY) return res.status(503).json({ error: '메일 발송이 아직 설정되지 않았어요.' });
