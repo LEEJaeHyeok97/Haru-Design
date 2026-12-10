@@ -113,14 +113,12 @@ async function verifyUser(req) {
 }
 
 async function ask({ system, schema, content, maxTokens }) {
-  const response = await client.beta.messages.create({
-    model: 'claude-opus-5-5',
+  const response = await client.messages.create({
+    model: 'claude-haiku-5-5',
     max_tokens: maxTokens,
     system,
     messages: [{ role: 'user', content }],
     output_config: { effort: 'low', format: { type: 'json_schema', schema } },
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
   });
   if (response.stop_reason === 'refusal') throw fail(422, '이 내용에는 답하지 못했어요.');
   if (response.stop_reason === 'max_tokens') throw fail(502, '답이 너무 길어져 끊겼어요. 다시 시도해 주세요.');

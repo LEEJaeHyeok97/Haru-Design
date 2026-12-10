@@ -170,14 +170,12 @@ function cleanDiagram(r) {
 }
 
 async function ask({ system, schema, effort, content }) {
-  const response = await client.beta.messages.create({
-    model: 'claude-opus-5-5',
+  const response = await client.messages.create({
+    model: 'claude-haiku-5-5',
     max_tokens: 16000,
     system,
     messages: [{ role: 'user', content }],
     output_config: { effort, format: { type: 'json_schema', schema } },
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
   });
   if (response.stop_reason === 'refusal') throw fail(422, '이 대화에는 답하지 못했어요. 설계 이야기로 다시 적어 주세요.');
   if (response.stop_reason === 'max_tokens') throw fail(502, '답이 너무 길어져 끊겼어요. 다시 보내 주세요.');

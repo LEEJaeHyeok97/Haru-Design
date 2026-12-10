@@ -140,8 +140,8 @@ async function draw(post) {
   const url = imageUrl(post.image_path);
   const text = `<problem>\n<title>${str(post.topic?.title, 200)}</title>\n<description>${str(post.topic?.description, 4000)}</description>\n</problem>\n\n<answer>\n${str(post.content, LIMITS.content)}\n</answer>\n\n`
     + (url ? '위 답안과 함께 올린 다이어그램 이미지의 아키텍처를 캔버스 형식으로 옮겨 주세요.' : '위 답안의 아키텍처를 다이어그램으로 옮겨 주세요.');
-  const response = await client.beta.messages.create({
-    model: 'claude-opus-5-5',
+  const response = await client.messages.create({
+    model: 'claude-haiku-5-5',
     max_tokens: 8000,
     system: SYSTEM,
     messages: [{
@@ -149,8 +149,6 @@ async function draw(post) {
       content: url ? [{ type: 'image', source: { type: 'url', url } }, { type: 'text', text }] : text,
     }],
     output_config: { effort: 'low', format: { type: 'json_schema', schema: SCHEMA } },
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
   });
   if (response.stop_reason === 'refusal' || response.stop_reason === 'max_tokens') throw fail(422, '이 글은 그림으로 옮기지 못했어요.');
   const d = toCanvas(JSON.parse(response.content.find((b) => b.type === 'text')?.text));

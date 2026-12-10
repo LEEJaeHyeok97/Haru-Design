@@ -117,14 +117,12 @@ async function evaluate({ title, description, content, image }) {
     text: `<problem>\n<title>${title}</title>\n<description>${description}</description>\n</problem>\n\n<answer>\n${content}\n</answer>\n\n${image ? '첨부한 이미지는 이 답안의 아키텍처 다이어그램입니다.' : '다이어그램은 첨부하지 않았습니다 (선택 사항이라 평가에 넣지 않습니다).'}\n위 답안을 평가해 주세요.`,
   });
 
-  const response = await client.beta.messages.create({
-    model: 'claude-opus-5-5',
+  const response = await client.messages.create({
+    model: 'claude-haiku-5-5',
     max_tokens: 16000,
     system: SYSTEM,
     messages: [{ role: 'user', content: userContent }],
     output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
   });
 
   if (response.stop_reason === 'refusal') throw fail(422, '이 답안은 평가하지 못했어요. 내용을 조금 바꿔 다시 시도해 주세요.');
