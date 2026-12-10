@@ -341,6 +341,14 @@ async function createSupabaseApi(onAuthChange) {
       const { data, error } = await sb.from('newsletter_sends').select('*').order('started_at', { ascending: false }).limit(1);
       return error ? null : data[0] || null;
     },
+    // 학습 단원으로 문제 초안 만들기 (api/topic.js). 저장하지 않고 { title, description, concept, lesson } 만 돌려준다.
+    async generateTopic(date) {
+      const token = (await sb.auth.getSession()).data.session?.access_token;
+      const r = await fetch('/api/topic', { method: 'POST', headers: { Authorization: `Bearer ${token || ''}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ date }) });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw Object.assign(new Error(data.error || '문제를 만들지 못했어요.'), { status: r.status });
+      return data;
+    },
     async sendTestMail() {
       const token = (await sb.auth.getSession()).data.session?.access_token;
       const r = await fetch('/api/newsletter', { method: 'POST', headers: { Authorization: `Bearer ${token || ''}` } });
@@ -845,6 +853,7 @@ function createDemoApi() {
     async deleteFeedback(id) { needAdmin(); db.feedback = (db.feedback || []).filter((f) => f.id !== id); save(); },
     async lastNewsletter() { return null; },
     async sendTestMail() { throw new Error('메일 발송은 데모 모드에서는 쓸 수 없어요.'); },
+    async generateTopic() { throw new Error('AI 문제 만들기는 데모 모드에서는 쓸 수 없어요.'); },
 
     async track(row) {
       db.events = (db.events || []).concat({ ...row, created_at: new Date().toISOString() }).slice(-3000);
@@ -1157,7 +1166,7 @@ function writeComposeHtml() {
 }
 
 /* ---------- AI와 대화하며 쓰기 ---------- */
-// 대화는 저장하지 않는다. 그림은 캔버스(state.diagram)에 바로 그리고, 끝나면 글을 state.draft 로 옮겨 직접 쓰기 화면에서 다듬어 올린다.
+// 대화는 저장하지 않는다. 그림은 캔버스(state.diagram)에 바로 그리고, '설계 올리기'를 누르면 대화를 글로 정리해 그림과 함께 바로 올린다.
 function chatStart() {
   const t = currentTopic();
   state.chat = {
@@ -1194,7 +1203,7 @@ function chatLogHtml() {
 
 function chatFinishLabel() {
   const c = state.chat;
-  return c.finishing ? '글로 옮기는 중…' : '글로 정리하기';
+  return !c.finishing ? '설계 올리기' : c.step === 'post' ? '올리는 중…' : '글로 정리하는 중…';
 }
 
 function chatComposeHtml() {
@@ -1272,27 +1281,50 @@ async function chatTurn() {
   $('#chat-input')?.focus({ preventScroll: true });
 }
 
-async function chatFinish(btn) {
+// 지금 글(content)과 그림을 올리고 글쓰기 상태를 비운다. 직접 쓰기 제출과 AI 대화의 '설계 올리기'가 같이 쓴다.
+async function publishDraft(content) {
+  const canvas = state.dgMode !== 'image' && state.diagram.nodes.length;
+  const file = canvas ? await dgExportPng() : state.dgMode === 'image' ? state.draftFile : null;
+  await api.createPost(state.topicId, content, file, canvas ? dgSaveShape(state.diagram) : null);
+  track('post_create');
+  updateFeed();
+  if (state.draftPreview?.startsWith('blob:')) URL.revokeObjectURL(state.draftPreview);
+  state.draft = TEMPLATE; state.draftFile = null; state.draftPreview = null; state.composing = false;
+  state.diagram = dgNew(); dgResetHistory(); state.dgMode = 'canvas'; state.review = null; state.composeMode = null; state.chat = null;
+  await refreshPosts(); await refreshTopics();
+  state.sort = 'new';
+  toast('설계를 올렸어요. 다른 사람들의 답도 둘러보세요');
+}
+
+// AI 대화의 '설계 올리기': 대화를 글로 정리해 그림과 함께 바로 올린다.
+// 닉네임이 없으면 먼저 정하게 한 뒤 이어서 올린다 (정리 요청 전에 막아 토큰을 헛쓰지 않게).
+async function chatFinish() {
   const c = state.chat;
   if (!c || c.loading || c.finishing) return;
-  // 직접 쓰기에서 써 둔 글이 있으면 한 번 더 눌러야 바꾼다
-  if (meaningful(state.draft) && state.draft !== c.lastDraft && !confirmed(btn, '한 번 더 누르면 써 둔 글을 바꿔요')) return;
-  c.finishing = true; renderChat();
+  if (!state.me) return openNickname(() => chatFinish());
+  c.finishing = true; c.step = 'write'; renderChat();
   const started = performance.now();
+  let content = null;
   try {
     const r = await api.interview(chatPayload({ finish: true }));
     track('ai_interview', 'finish', { status: 200, duration_ms: Math.round(performance.now() - started) });
-    state.draft = r.content; c.lastDraft = r.content;
-    if (state.diagram.nodes.length) state.dgMode = 'canvas';
-    state.review = null; state.composeMode = 'write'; c.finishing = false;
-    render();
-    $('#post-content')?.focus({ preventScroll: true });
-    return toast('대화를 글로 정리했어요. 다듬은 뒤 올려 주세요');
+    content = r.content; c.lastDraft = r.content;
   } catch (e) {
     track('ai_interview', 'finish', { status: e.status || 500, duration_ms: Math.round(performance.now() - started) });
-    toast(friendlyError(e));
+    c.finishing = false; renderChat();
+    return toast(friendlyError(e));
   }
-  c.finishing = false; renderChat();
+  c.step = 'post'; renderChat();
+  try {
+    state.dgMode = 'canvas';
+    await publishDraft(content);
+    render();
+  } catch (e) {
+    // 올리기만 실패하면 정리한 글을 직접 쓰기로 옮겨, 다시 올릴 수 있게 둔다
+    state.draft = content; state.review = null; state.composeMode = 'write'; c.finishing = false;
+    render();
+    toast(`${friendlyError(e)} · 정리한 글은 남겨 뒀어요`);
+  }
 }
 
 /* ---------- AI 평가 ---------- */
@@ -3587,7 +3619,7 @@ function viewAdmin() {
   ${subscribersHtml()}
   ${feedbackAdminHtml()}
   ${sponsorsAdminHtml()}
-  <div><h1 class="page-title">문제 관리</h1><p class="page-sub">날짜마다 문제 하나가 그날 0시(한국 시간)에 공개돼요. 미래 날짜로 미리 예약해 둘 수 있어요.</p></div>
+  <div><h1 class="page-title">문제 관리</h1><p class="page-sub">날짜마다 문제 하나가 그날 0시(한국 시간)에 공개돼요. 미래 날짜로 미리 예약해 둘 수 있어요.<br>비어 있는 날은 전날 밤 9시에 AI가 '학습' 단원을 돌아가며 골라 문제를 자동으로 넣어요. 그 전에 직접 넣으면 직접 넣은 문제가 쓰여요.</p></div>
   <section class="panel">
     <h2>${e.id ? '문제 수정' : '새 문제 등록'}</h2>
     <p class="hint">${e.id ? '수정한 내용은 바로 반영돼요.' : `비어 있는 가장 가까운 날짜(${fmtDate(e.publish_date)})로 채워 두었어요.`}</p>
@@ -3600,6 +3632,7 @@ function viewAdmin() {
         <textarea id="t-desc" placeholder="예: 피크 때 초당 5,000번 좋아요가 눌립니다. DB는 MySQL 한 대예요.">${esc(e.description)}</textarea></div>
       <div class="actions">
         ${e.id ? '<button class="btn ghost" type="button" data-act="cancel-edit">취소</button>' : ''}
+        <button class="btn" type="button" data-act="ai-topic" title="공개 날짜에 맞는 학습 단원으로 초안을 채워요. 저장은 직접 눌러야 해요.">AI로 만들기</button>
         <button class="btn primary" type="submit">${e.id ? '수정 저장' : '문제 등록'}</button>
       </div>
     </form>
@@ -4783,7 +4816,7 @@ document.addEventListener('click', async (ev) => {
   if (act === 'chat-choice') return chatSend(el.dataset.text);
   if (act === 'chat-retry') return chatTurn();
   if (act === 'chat-see-canvas') return $('#dg')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  if (act === 'chat-finish') return chatFinish(el);
+  if (act === 'chat-finish') return chatFinish();
   if (act === 'chat-reset') { if (!confirmed(el, '한 번 더 누르면 대화를 지워요')) return; chatStart(); render(); $('#chat-input')?.focus(); return; }
   if (act === 'ai-review') return runReview();
   if (act === 'feed-open') return openFeedItem(Number(el.dataset.t) || el.dataset.t, Number(el.dataset.p) || el.dataset.p, !!el.dataset.c);
@@ -4847,6 +4880,19 @@ document.addEventListener('click', async (ev) => {
   if (act === 'del-sub-co') {
     try { await api.deleteSubCompany(Number(el.dataset.id)); await loadSubCompanies(); renderSubscribers(); toast('회사를 뺐어요'); }
     catch (e) { toast(friendlyError(e)); }
+    return;
+  }
+  if (act === 'ai-topic') {
+    const date = $('#t-date')?.value;
+    if (!date) return toast('공개 날짜를 먼저 골라 주세요.');
+    if ((meaningful($('#t-title').value) || meaningful($('#t-desc').value)) && !confirmed(el, '한 번 더 누르면 적어 둔 내용을 바꿔요')) return;
+    el.disabled = true; el.textContent = 'AI가 만드는 중… (1~2분)';
+    try {
+      const r = await api.generateTopic(date);
+      $('#t-title').value = r.title; $('#t-desc').value = r.description;
+      toast(`'${r.lesson?.title || '학습'}' 단원으로 만들었어요. 확인하고 등록해 주세요`);
+    } catch (e) { toast(friendlyError(e)); }
+    el.disabled = false; el.textContent = 'AI로 만들기';
     return;
   }
   if (act === 'test-mail') {
@@ -5008,17 +5054,7 @@ document.addEventListener('submit', async (ev) => {
     state.busy = true; state.draft = content; render();
     try {
       if (!state.me) { await api.ensureUser(nickname); await refreshMe(); }
-      const canvas = state.dgMode !== 'image' && state.diagram.nodes.length;
-      const file = canvas ? await dgExportPng() : state.dgMode === 'image' ? state.draftFile : null;
-      await api.createPost(state.topicId, content, file, canvas ? dgSaveShape(state.diagram) : null);
-      track('post_create');
-      updateFeed();
-      if (state.draftPreview?.startsWith('blob:')) URL.revokeObjectURL(state.draftPreview);
-      state.draft = TEMPLATE; state.draftFile = null; state.draftPreview = null; state.composing = false;
-      state.diagram = dgNew(); dgResetHistory(); state.dgMode = 'canvas'; state.review = null; state.composeMode = null; state.chat = null;
-      await refreshPosts(); await refreshTopics();
-      state.sort = 'new';
-      toast('설계를 올렸어요. 다른 사람들의 답도 둘러보세요');
+      await publishDraft(content);
     } catch (e) { toast(friendlyError(e)); }
     state.busy = false; render();
     return;
