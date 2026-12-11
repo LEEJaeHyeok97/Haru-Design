@@ -930,11 +930,18 @@ function track(type, path = null, extra = {}) {
 const publishedTopics = () => state.topics.filter((t) => t.publish_date <= kstDate());
 const currentTopic = () => state.topics.find((t) => t.id === state.topicId) || null;
 
+// 화면을 옮길 때마다 주소를 history 에 쌓아 브라우저 뒤로 가기가 사이트 안에서 움직이게 한다.
+// 뒤로/앞으로 가기(popstate)와 처음 열 때(boot)는 이미 그 주소에 있으므로 쌓지 않고 바꾸기만 한다.
+let navReplace = false;
 function go(view, topicId = null) {
   state.view = view;
   if (topicId != null) state.topicId = topicId;
-  const hash = view === 'topic' ? 'archive' : view === 'lesson' ? `learn/${state.lessonId}` : view;
-  try { history.replaceState(null, '', view === 'today' ? location.pathname + location.search : '#' + hash); } catch { /* frame may refuse */ }
+  const hash = view === 'topic' ? `topic/${encodeURIComponent(state.topicId)}` : view === 'lesson' ? `learn/${encodeURIComponent(state.lessonId)}` : view;
+  const url = view === 'today' ? location.pathname + location.search : '#' + hash;
+  const same = url === (url.startsWith('#') ? location.hash : location.pathname + location.search + location.hash);
+  // 팝업 칸 위에서 화면을 옮기면 그 칸을 새 화면으로 바꿔 쓴다 (팝업 칸이 history 에 남지 않게)
+  const replace = navReplace || same || !!history.state?.popup;
+  try { history[replace ? 'replaceState' : 'pushState'](null, '', url); } catch { /* frame may refuse */ }
   window.scrollTo({ top: 0 });
   render();
   track('view', '/' + view);
@@ -4537,6 +4544,7 @@ function render() {
   else if (state.view === 'admin') main.innerHTML = viewAdmin();
   else main.innerHTML = viewTopic(state.view === 'today');
   document.body.classList.toggle('composing', !!$('.compose-sheet'));
+  syncPopupHistory();
   document.body.classList.toggle('has-fab', !!$('.fab'));
   renderRail();
   renderFeed();
@@ -4548,6 +4556,27 @@ function render() {
 }
 
 /* ---------- loading per view ---------- */
+// 지금 주소(#archive, #topic/아이디, #learn/단원 …)에 맞는 화면을 연다. history 에는 쌓지 않는다.
+async function route() {
+  const hash = location.hash.replace('#', '');
+  navReplace = true;
+  try {
+    if (hash === 'admin' || hash === 'archive') { await refreshTopics(); go(hash); }
+    else if (hash === 'learn' || hash.startsWith('learn/')) {
+      await refreshTopics();
+      const id = decodeURIComponent(hash.split('/')[1] || '');
+      if (lessonById(id)) openLesson(id); else go('learn');
+    }
+    else if (hash.startsWith('topic/')) {
+      await refreshTopics();
+      const raw = decodeURIComponent(hash.slice(6));
+      const t = state.topics.find((x) => String(x.id) === raw);
+      if (t) await openTopic(t.id); else go('archive');
+    }
+    else await openToday();
+  } finally { navReplace = false; }
+  return hash;
+}
 async function openToday() {
   await refreshTopics();
   const today = kstDate();
@@ -4718,6 +4747,30 @@ function openReply(postId, rootId, nick) {
   if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
 }
 function closeLayer() { $('#layer').innerHTML = ''; }
+
+/* ---------- 팝업과 뒤로 가기 ---------- */
+// 팝업(#layer)이나 글쓰기 창이 열리면 같은 주소로 history 를 한 칸 쌓아, 뒤로 가기가 페이지 대신 팝업을 닫게 한다.
+// 닫기 버튼·Esc 로 닫으면 쌓아 둔 칸을 history.back() 으로 되돌린다 (그때 오는 popstate 는 무시).
+let popSkip = false;
+const popupOpen = () => !!$('#layer')?.innerHTML || (state.composing && !!$('.compose-sheet'));
+function syncPopupHistory() {
+  const open = popupOpen(), marked = !!history.state?.popup;
+  try {
+    if (open && !marked) history.pushState({ popup: true }, '', location.href);
+    else if (!open && marked) { popSkip = true; history.back(); }
+  } catch { /* frame may refuse */ }
+}
+function onPopState() {
+  if (popSkip) { popSkip = false; return syncPopupHistory(); } // 되돌리는 사이 다른 팝업이 열렸으면 다시 쌓는다
+  if (popupOpen()) {
+    if ($('#layer').innerHTML) closeLayer();
+    else if (!state.busy) { state.composing = false; render(); }
+    syncPopupHistory(); // 아직 열린 것(올리는 중인 글쓰기 창, 팝업 아래 글쓰기 창)이 있으면 다시 한 칸 쌓는다
+    return;
+  }
+  if (history.state?.popup) try { history.replaceState(null, '', location.href); } catch { /* frame may refuse */ }
+  route();
+}
 function openLightbox(src) {
   $('#layer').innerHTML = `<div class="overlay lightbox" data-act="close-layer" role="dialog" aria-label="다이어그램 크게 보기"><img src="${esc(src)}" alt="설계 다이어그램 원본"></div>`;
 }
@@ -5216,14 +5269,9 @@ if (topbar) new ResizeObserver(() => document.documentElement.style.setProperty(
       api.subscriberCount().then((n) => { state.subCount = n; renderChrome(); }).catch(() => {});
       loadSubCompanies();
     }
-    const hash = location.hash.replace('#', '');
-    if (hash === 'admin' || hash === 'archive') { await refreshTopics(); go(hash); }
-    else if (hash === 'learn' || hash.startsWith('learn/')) {
-      await refreshTopics();
-      const id = decodeURIComponent(hash.split('/')[1] || '');
-      if (lessonById(id)) openLesson(id); else go('learn');
-    }
-    else await openToday();
+    const hash = await route();
+    window.addEventListener('popstate', onPopState);
+    new MutationObserver(syncPopupHistory).observe($('#layer'), { childList: true });
     if (hash !== 'admin' && !hash.startsWith('learn')) setTimeout(openLearnPromo, 600);
   } catch (e) {
     $('#main').innerHTML = `<section class="panel"><h2>앱을 시작하지 못했어요</h2><p class="hint">${esc(friendlyError(e))}</p><p class="hint">app.js 의 CONFIG(Supabase URL, anon key)와 schema.sql 실행 여부를 확인해 주세요.</p></section>`;
