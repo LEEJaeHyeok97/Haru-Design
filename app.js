@@ -88,6 +88,31 @@ function onNextFrame(fn) {
   return () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; fn(); }); } };
 }
 
+// 스트리밍으로 받은 AI 답을 한 줄(문장)씩 부드럽게 나타나게 한다.
+// fader() 가 돌려준 fade(key) 는 그 조각이 처음 보일 때 시각을 기억해, 요소에 붙일 속성을 준다.
+// 한꺼번에 여러 줄이 와도 FADE_GAP 씩 늦춰 차례로 나타나고, 다시 그려도 animation-delay 로 이어서 움직인다.
+const FADE_MS = 500, FADE_GAP = 220;
+function fader() {
+  const at = new Map();
+  let last = 0;
+  return (key) => {
+    const now = performance.now();
+    if (!at.has(key)) { last = Math.max(now, last + FADE_GAP); at.set(key, last); }
+    const delay = Math.round(at.get(key) - now);
+    return delay <= -FADE_MS ? '' : ` data-fade style="animation-delay:${delay}ms"`;
+  };
+}
+const noFade = () => '';
+// 글을 문장 단위로 자른다. final 이 아니면 아직 끝나지 않은 마지막 문장은 빼고 기다린다.
+function textUnits(text, final) {
+  const out = [], re = /[.!?…]+["')\]]*\s+|\n+/g;
+  let i = 0, m;
+  while ((m = re.exec(text))) { out.push(text.slice(i, m.index + m[0].length)); i = m.index + m[0].length; }
+  if (final && i < text.length) out.push(text.slice(i));
+  return out;
+}
+const fadeText = (fade, key, text, final) => textUnits(String(text || ''), final).map((u, i) => `<span${fade(key + i)}>${esc(u)}</span>`).join('');
+
 function friendlyError(e) {
   const m = (e && (e.message || e.error_description)) || String(e);
   if (/Invalid login credentials/i.test(m)) return '이메일 또는 비밀번호가 맞지 않아요.';
@@ -1240,18 +1265,21 @@ function chatLogHtml() {
     if (m.role === 'me') return `<div class="chat-msg me"><p>${esc(m.text)}</p></div>`;
     const changes = (m.changes || []).slice(0, 8);
     const canPick = i === last && !c.loading && !c.finishing && m.choices?.length;
+    // 방금 스트리밍으로 받은 답(m.fade)은 남은 문장과 그림 변경·답 후보까지 차례로 나타난다
+    const fade = m.fade || noFade;
     return `<div class="chat-msg ai">
       <span class="chat-ava" aria-hidden="true">AI</span>
       <div class="chat-body">
-        ${changes.length ? `<button class="chat-changes" type="button" data-act="chat-see-canvas" title="그림에서 보기" aria-label="그림에서 바뀐 것 보기">${changes.map((x) => `<span class="chg ${x.op}">${CHANGE_LABEL[x.op]} ${esc(x.label)}</span>`).join('')}</button>` : ''}
-        <p>${esc(m.text)}</p>
-        ${canPick ? `<div class="chat-choices">${m.choices.map((t) => `<button class="btn small" type="button" data-act="chat-choice" data-text="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}
+        <p>${m.fade ? fadeText(fade, 'r', m.text, true) : esc(m.text)}</p>
+        ${changes.length ? `<button class="chat-changes" type="button" data-act="chat-see-canvas" title="그림에서 보기" aria-label="그림에서 바뀐 것 보기"${fade('chg')}>${changes.map((x) => `<span class="chg ${x.op}">${CHANGE_LABEL[x.op]} ${esc(x.label)}</span>`).join('')}</button>` : ''}
+        ${canPick ? `<div class="chat-choices"${fade('pick')}>${m.choices.map((t) => `<button class="btn small" type="button" data-act="chat-choice" data-text="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}
       </div>
     </div>`;
   }).join('');
-  // 답이 만들어지는 중이면 온 데까지 보여 주고, 아직 한 글자도 없으면 점 세 개
-  const wait = !c.loading ? '' : `<div class="chat-msg ai"><span class="chat-ava" aria-hidden="true">AI</span><div class="chat-body">${c.partial
-    ? `<p class="chat-streaming">${esc(c.partial)}</p>`
+  // 답이 만들어지는 중이면 끝난 문장부터 한 줄씩 보여 주고, 아직 한 문장도 없으면 점 세 개
+  const streamed = c.loading && c.fade ? fadeText(c.fade, 'r', c.partial, false) : '';
+  const wait = !c.loading ? '' : `<div class="chat-msg ai"><span class="chat-ava" aria-hidden="true">AI</span><div class="chat-body">${streamed
+    ? `<p class="chat-streaming">${streamed}</p>`
     : '<p class="chat-typing" aria-label="답을 쓰는 중"><i></i><i></i><i></i></p>'}</div></div>`;
   const err = c.error ? `<div class="chat-err" role="alert"><span>${esc(c.error)}</span><button class="btn small" type="button" data-act="chat-retry">다시 보내기</button></div>` : '';
   return items + wait + err;
@@ -1318,7 +1346,7 @@ async function chatSend(text) {
 async function chatTurn() {
   const c = state.chat;
   if (!c || !currentTopic()) return;
-  c.loading = true; c.error = null; c.partial = ''; renderChat();
+  c.loading = true; c.error = null; c.partial = ''; c.fade = fader(); renderChat();
   const started = performance.now();
   const paint = onNextFrame(renderChat);
   try {
@@ -1327,14 +1355,14 @@ async function chatTurn() {
     });
     track('ai_interview', 'turn', { status: 200, duration_ms: Math.round(performance.now() - started) });
     const { fresh, changes } = dgMutate(() => dgApplyAi(r));
-    c.log.push({ role: 'ai', text: r.reply, choices: r.choices || [], changes });
+    c.log.push({ role: 'ai', text: r.reply, choices: r.choices || [], changes, fade: c.fade });
     c.ready = c.ready || !!r.ready;
     dgFlash(fresh);
   } catch (e) {
     track('ai_interview', 'turn', { status: e.status || 500, duration_ms: Math.round(performance.now() - started) });
     c.error = friendlyError(e);
   }
-  c.loading = false; c.partial = '';
+  c.loading = false; c.partial = ''; c.fade = null;
   renderChat();
   if ($('#dg-svg')) dgRender();
   $('#chat-input')?.focus({ preventScroll: true });
@@ -1396,27 +1424,32 @@ function reviewHtml() {
       <button class="btn small" type="button" data-act="ai-review" ${loading || state.busy ? 'disabled' : ''}>${loading ? '평가하는 중…' : r?.result ? '다시 평가받기' : 'AI 평가 받기'}</button>
     </div>`;
   let body = '';
-  // 평가가 만들어지는 중이면 온 데까지(r.partial) 같은 모양으로 보여 준다
+  // 평가가 만들어지는 중이면 다 쓰인 항목만(r.partial) 같은 모양으로, 한 줄씩 나타나게 보여 준다.
+  // 어떤 항목이 다 쓰였는지는 그 뒤 항목이 시작됐는지로 안다.
   const x = r?.result || (loading && r.partial);
-  if (loading && !x) body = '<p class="ai-wait">글과 다이어그램을 읽고 있어요. 보통 20~40초 걸려요.</p>';
-  else if (r?.error) body = `<p class="err" role="alert">${esc(r.error)}</p>`;
+  if (r?.error) body = `<p class="err" role="alert">${esc(r.error)}</p>`;
   else if (x) {
+    const done = !!r.result, fade = r.fade || noFade;
     const arr = (v) => (Array.isArray(v) ? v : []);
     const num = (v) => (Number.isFinite(v) ? v : null);
-    const strs = arr(x.strengths).filter((s) => typeof s === 'string' && s);
-    const fixes = arr(x.improvements).filter((s) => typeof s === 'string' && s);
-    const list = (items) => `<ul>${items.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>`;
-    body = `
-      <div class="ai-score"><b class="mono">${num(x.score) ?? '–'}</b><span>/ 100</span><p>${esc(x.summary)}</p></div>
-      <div class="ai-criteria">${arr(x.criteria).filter((c) => c?.name).map((c) => `
-        <div class="ai-crit">
+    const upto = (items, more) => items.filter((_, i) => done || more || i < items.length - 1);
+    const crits = upto(arr(x.criteria).filter((c) => c?.name), x.strengths !== undefined);
+    const strs = upto(arr(x.strengths).filter((s) => typeof s === 'string' && s), x.improvements !== undefined);
+    const fixes = upto(arr(x.improvements).filter((s) => typeof s === 'string' && s), false);
+    const list = (key, items) => `<ul>${items.map((s, i) => `<li${fade(key + i)}>${esc(s)}</li>`).join('')}</ul>`;
+    const score = num(x.score);
+    body = score == null ? '' : `
+      <div class="ai-score"><b class="mono"${fade('score')}>${score}</b><span${fade('score')}>/ 100</span><p>${fadeText(fade, 'sum', x.summary, done || x.criteria !== undefined)}</p></div>
+      <div class="ai-criteria">${crits.map((c) => `
+        <div class="ai-crit"${fade('c' + c.name)}>
           <div class="ai-crit-head"><span>${esc(c.name)}</span><b class="mono">${num(c.score) ?? '–'}<small>/10</small></b></div>
           <div class="ai-bar" aria-hidden="true"><i style="width:${(num(c.score) ?? 0) * 10}%"></i></div>
           <p>${esc(c.comment)}</p>
         </div>`).join('')}</div>
-      ${strs.length ? `<div class="ai-list good"><h4>잘한 점</h4>${list(strs)}</div>` : ''}
-      ${fixes.length ? `<div class="ai-list fix"><h4>더 좋아질 수 있는 점</h4>${list(fixes)}</div>` : ''}`;
+      ${strs.length ? `<div class="ai-list good"><h4${fade('good')}>잘한 점</h4>${list('g', strs)}</div>` : ''}
+      ${fixes.length ? `<div class="ai-list fix"><h4${fade('fix')}>더 좋아질 수 있는 점</h4>${list('f', fixes)}</div>` : ''}`;
   }
+  if (loading && !body) body = '<p class="ai-wait">글과 다이어그램을 읽고 있어요. 보통 20~40초 걸려요.</p>';
   return `<section class="ai-review" aria-live="polite" aria-busy="${loading}">${head}${body}</section>`;
 }
 // 평가 칸만 다시 그린다 (스트리밍 중에 글쓰기 화면 전체를 다시 그리지 않도록)
@@ -1442,12 +1475,13 @@ async function runReview() {
     if (file) { const { blob } = await prepareImage(file, { max: 1400 }); image = await blobToDataURL(blob); }
     started = performance.now();
     const ask = state.review;
+    ask.fade = fader();
     const paint = onNextFrame(renderReview);
     const result = await api.review({ topic: { title: topic.title, description: topic.description }, content, image }, (p) => {
       if (state.review === ask) { ask.partial = p; paint(); }
     });
     track('ai_review', null, { status: 200, duration_ms: Math.round(performance.now() - started) });
-    state.review = { result };
+    state.review = { result, fade: ask.fade };
   } catch (e) {
     if (started) track('ai_review', null, { status: e.status || 500, duration_ms: Math.round(performance.now() - started) });
     state.review = { error: friendlyError(e) };
@@ -2616,11 +2650,13 @@ function simExplainHtml(v) {
   if (!x) return '<div class="dg-sim-ai"><button class="btn small" type="button" data-dg-act="sim-explain"><span class="chip ai">AI</span>이 결과 해설 듣기</button></div>';
   if (x === 'loading') return '<div class="dg-sim-ai" role="status"><span class="spinner" aria-hidden="true"></span>AI가 결과를 읽고 있어요</div>';
   if (x.error) return `<div class="dg-sim-ai"><p class="err">${esc(x.error)}</p><button class="btn small" type="button" data-dg-act="sim-explain">다시 시도</button></div>`;
-  // x.partial 이면 아직 만들어지는 중인 해설이다
-  const points = (Array.isArray(x.points) ? x.points : []).filter((p) => p && (p.title || p.body));
-  return `<div class="dg-sim-ai done" aria-busy="${!!x.partial}"><h4><span class="chip ai">AI</span>해설${x.partial ? '<span class="spinner" aria-hidden="true"></span>' : ''}</h4><p>${esc(x.summary)}</p>
-    ${points.length ? `<ul>${points.map((p) => `<li><b>${esc(p.title)}</b><span>${esc(p.body)}</span></li>`).join('')}</ul>` : ''}
-    ${x.partial ? '' : '<p class="ai-fig-note">가정값으로 계산한 결과를 AI가 풀어 쓴 참고용 해설이에요.</p>'}</div>`;
+  // x.partial 이면 아직 만들어지는 중인 해설이다. 다 쓰인 문장과 항목만 한 줄씩 나타나게 보여 준다.
+  const fade = x.fade || noFade, done = !x.partial;
+  const all = (Array.isArray(x.points) ? x.points : []).filter((p) => p && (p.title || p.body));
+  const points = all.filter((_, i) => done || i < all.length - 1);
+  return `<div class="dg-sim-ai done" aria-busy="${!done}"><h4><span class="chip ai">AI</span>해설${done ? '' : '<span class="spinner" aria-hidden="true"></span>'}</h4><p>${fadeText(fade, 's', x.summary, done || x.points !== undefined)}</p>
+    ${points.length ? `<ul>${points.map((p, i) => `<li${fade('p' + i)}><b>${esc(p.title)}</b><span>${esc(p.body)}</span></li>`).join('')}</ul>` : ''}
+    ${done ? `<p class="ai-fig-note"${fade('note')}>가정값으로 계산한 결과를 AI가 풀어 쓴 참고용 해설이에요.</p>` : ''}</div>`;
 }
 // 해설 칸만 다시 그린다 (스트리밍 중에 차트까지 다시 그리지 않도록)
 function simRenderExplain(v) {
@@ -2648,11 +2684,12 @@ async function simExplain() {
   v.explain = 'loading'; dgSimRenderPanel();
   track('simulate', 'explain');
   try {
+    const fade = fader();
     const paint = onNextFrame(() => { if (dgView.sim === v && v.acc === run) simRenderExplain(v); });
     const r = await api.simExplain(payload, (p) => {
-      if (dgView.sim === v && v.acc === run && typeof p.summary === 'string') { v.explain = { summary: p.summary, points: p.points, partial: true }; paint(); }
+      if (dgView.sim === v && v.acc === run && typeof p.summary === 'string') { v.explain = { summary: p.summary, points: p.points, partial: true, fade }; paint(); }
     });
-    if (dgView.sim === v && v.acc === run) v.explain = { summary: r.summary || '', points: r.points || [] };
+    if (dgView.sim === v && v.acc === run) v.explain = { summary: r.summary || '', points: r.points || [], fade };
   } catch (e) {
     if (dgView.sim === v && v.acc === run) v.explain = { error: e.status === 401 ? '닉네임을 정한 뒤에 쓸 수 있어요. 글을 올리거나 댓글을 달면 닉네임이 생겨요.' : friendlyError(e) };
   }
