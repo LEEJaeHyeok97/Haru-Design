@@ -82,6 +82,12 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2600);
 }
 
+// 여러 번 불러도 다음 화면 그릴 때 한 번만 fn 을 부르는 함수를 만든다 (스트리밍 중 다시 그리기용)
+function onNextFrame(fn) {
+  let queued = false;
+  return () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; fn(); }); } };
+}
+
 function friendlyError(e) {
   const m = (e && (e.message || e.error_description)) || String(e);
   if (/Invalid login credentials/i.test(m)) return '이메일 또는 비밀번호가 맞지 않아요.';
@@ -94,6 +100,51 @@ function friendlyError(e) {
   if (/row-level security/i.test(m)) return '권한이 없어요. 로그인 상태나 관리자 권한을 확인해 주세요.';
   if (/storage|quota/i.test(m)) return '이미지를 저장하지 못했어요. 더 작은 이미지로 다시 시도해 주세요.';
   return m;
+}
+
+// 만들어지는 중인 JSON 글자를 읽을 수 있는 데까지 읽는다 (AI 답을 받는 동안 먼저 보여 주려고).
+// 열린 문자열·배열·객체를 닫아 보고, 안 되면 마지막 쉼표나 괄호 뒤까지 잘라 다시 읽는다.
+function partialJson(s) {
+  const stack = [], cuts = [];
+  let inStr = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) { if (ch === '\\') i++; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true;
+    else if (ch === '{' || ch === '[') { stack.push(ch === '{' ? '}' : ']'); cuts.push([i + 1, stack.slice()]); }
+    else if (ch === '}' || ch === ']') stack.pop();
+    else if (ch === ',') cuts.push([i, stack.slice()]);
+  }
+  const parse = (t, st) => { try { return JSON.parse(t + st.slice().reverse().join('')); } catch { return undefined; } };
+  let v;
+  // 문자열 안에서 끊겼으면 덜 온 이스케이프를 떼고 닫는다. 끝이 숫자·true 처럼 덜 끝났을 수 있는 값이면 건너뛴다.
+  if (inStr) v = parse(s.replace(/\\u[0-9a-fA-F]{0,3}$/, '').replace(/(^|[^\\])((?:\\\\)*)\\$/, '$1$2') + '"', stack);
+  else if (/[}\]"]\s*$/.test(s)) v = parse(s, stack);
+  for (let k = cuts.length - 1; v === undefined && k >= 0; k--) v = parse(s.slice(0, cuts[k][0]), cuts[k][1]);
+  return v === undefined ? null : v;
+}
+
+// 서버가 NDJSON 으로 흘려보낸 AI 답을 읽는다: {"d":조각} 을 모아 onPartial 로 넘기고, {"done":결과} 를 돌려준다.
+async function readAiStream(r, onPartial, fallback) {
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '', text = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    let grew = false;
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const m = JSON.parse(line);
+      if (m.error) throw Object.assign(new Error(m.error), { status: m.status || 500 });
+      if (m.done) return m.done;
+      if (typeof m.d === 'string') { text += m.d; grew = true; }
+    }
+    if (grew) { const p = partialJson(text); if (p && typeof p === 'object') onPartial(p); }
+  }
+  throw Object.assign(new Error(fallback), { status: 502 });
 }
 
 /* 이미지: 긴 변 기준으로 줄이고, 작은 PNG(다이어그램)는 원본 유지 */
@@ -140,6 +191,20 @@ async function createSupabaseApi(onAuthChange) {
   const isExternal = (path) => /^(data:|https?:)/.test(path || '');
   const publicUrl = (path) => (!path ? null : isExternal(path) ? path : sb.storage.from(CONFIG.BUCKET).getPublicUrl(path).data.publicUrl);
   const must = ({ data, error }) => { if (error) throw error; return data; };
+  // AI 평가·대화·해설 (Vercel 서버 함수). 만료된 토큰은 getSession 이 갱신해 준다.
+  // onPartial 을 주면 stream 으로 받아, 만들어지는 중인 답을 조각마다 넘겨 준다.
+  const aiCall = async (url, payload, onPartial, fallback) => {
+    const token = (await sb.auth.getSession()).data.session?.access_token;
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token || ''}` },
+      body: JSON.stringify(onPartial ? { ...payload, stream: true } : payload),
+    });
+    if (r.ok && onPartial && r.body && /ndjson/.test(r.headers.get('content-type') || '')) return readAiStream(r, onPartial, fallback);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(data.error || fallback), { status: r.status });
+    return data;
+  };
 
   return {
     async me() {
@@ -247,30 +312,10 @@ async function createSupabaseApi(onAuthChange) {
       ];
     },
 
-    // AI 평가는 Vercel 서버 함수(/api/review)가 처리한다. 만료된 토큰은 getSession 이 갱신해 준다.
-    async review(payload) {
-      const token = (await sb.auth.getSession()).data.session?.access_token;
-      const r = await fetch('/api/review', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token || ''}` },
-        body: JSON.stringify(payload),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw Object.assign(new Error(data.error || 'AI 평가를 받지 못했어요. 잠시 뒤 다시 시도해 주세요.'), { status: r.status });
-      return data;
-    },
+    // AI 평가 (/api/review). onPartial 이 있으면 만들어지는 대로 받는다.
+    review(payload, onPartial) { return aiCall('/api/review', payload, onPartial, 'AI 평가를 받지 못했어요. 잠시 뒤 다시 시도해 주세요.'); },
     // AI와 대화하며 쓰기 (/api/interview). { finish } 가 없으면 다음 질문과 고친 그림, 있으면 정리한 글을 준다.
-    async interview(payload) {
-      const token = (await sb.auth.getSession()).data.session?.access_token;
-      const r = await fetch('/api/interview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token || ''}` },
-        body: JSON.stringify(payload),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw Object.assign(new Error(data.error || 'AI 답을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.'), { status: r.status });
-      return data;
-    },
+    interview(payload, onPartial) { return aiCall('/api/interview', payload, onPartial, 'AI 답을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.'); },
     // 설계 시뮬레이션의 AI 부분 (/api/simulate). 문제에 맞춘 상황은 로그인 없이, 결과 해설은 로그인 후에.
     // simScenario 돌려주는 값: { status: 'done', scenario } | { status: 'pending' | 'failed' }
     async simScenario(topicId) {
@@ -280,17 +325,7 @@ async function createSupabaseApi(onAuthChange) {
       if (!r.ok) throw Object.assign(new Error(data.error || '문제 상황을 받지 못했어요.'), { status: r.status });
       return data;
     },
-    async simExplain(payload) {
-      const token = (await sb.auth.getSession()).data.session?.access_token;
-      const r = await fetch('/api/simulate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token || ''}` },
-        body: JSON.stringify({ mode: 'explain', ...payload }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw Object.assign(new Error(data.error || 'AI 해설을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.'), { status: r.status });
-      return data;
-    },
+    simExplain(payload, onPartial) { return aiCall('/api/simulate', { mode: 'explain', ...payload }, onPartial, 'AI 해설을 받지 못했어요. 잠시 뒤 다시 시도해 주세요.'); },
     // 올라온 글을 AI 가 채점한다 (/api/review 에 postId). 결과는 서버가 저장하므로 로그인이 필요 없다.
     // 돌려주는 값: { status: 'done', score, review } | { status: 'pending' | 'failed' }
     async scorePost(postId) {
@@ -620,6 +655,17 @@ function demoSimExplain({ diagram, result }) {
     points,
   };
 }
+// 데모에서도 서버처럼 JSON 글자를 조금씩 흘려 partialJson 으로 읽어 넘긴다
+async function demoStream(result, onPartial) {
+  if (!onPartial) return result;
+  const text = JSON.stringify(result);
+  for (let i = 8; i < text.length; i += 8) {
+    await new Promise((r) => setTimeout(r, 25));
+    const p = partialJson(text.slice(0, i));
+    if (p) onPartial(p);
+  }
+  return result;
+}
 function demoInterview({ messages, diagram: cur, finish }) {
   const mine = messages.filter((m) => m.role === 'me').map((m) => m.text);
   const all = mine.join('\n');
@@ -767,19 +813,19 @@ function createDemoApi() {
       ].filter((x) => x.at >= since);
     },
     async review() { throw new Error('AI 평가는 데모 모드에서는 쓸 수 없어요.'); },
-    async interview(payload) {
+    async interview(payload, onPartial) {
       await new Promise((r) => setTimeout(r, 600));
-      return demoInterview(payload);
+      return demoStream(demoInterview(payload), onPartial);
     },
     async simScenario(topicId) {
       await new Promise((r) => setTimeout(r, 800));
       const t = db.topics.find((x) => x.id === topicId);
       return t ? { status: 'done', scenario: demoSimScenario(t) } : { status: 'failed' };
     },
-    async simExplain(payload) {
+    async simExplain(payload, onPartial) {
       need();
       await new Promise((r) => setTimeout(r, 1200));
-      return demoSimExplain(payload);
+      return demoStream(demoSimExplain(payload), onPartial);
     },
     // 데모에서는 Claude 대신 글 길이와 단락으로 그럴듯한 점수를 만든다
     async scorePost(postId) {
@@ -1203,7 +1249,10 @@ function chatLogHtml() {
       </div>
     </div>`;
   }).join('');
-  const wait = c.loading ? '<div class="chat-msg ai"><span class="chat-ava" aria-hidden="true">AI</span><div class="chat-body"><p class="chat-typing" aria-label="답을 쓰는 중"><i></i><i></i><i></i></p></div></div>' : '';
+  // 답이 만들어지는 중이면 온 데까지 보여 주고, 아직 한 글자도 없으면 점 세 개
+  const wait = !c.loading ? '' : `<div class="chat-msg ai"><span class="chat-ava" aria-hidden="true">AI</span><div class="chat-body">${c.partial
+    ? `<p class="chat-streaming">${esc(c.partial)}</p>`
+    : '<p class="chat-typing" aria-label="답을 쓰는 중"><i></i><i></i><i></i></p>'}</div></div>`;
   const err = c.error ? `<div class="chat-err" role="alert"><span>${esc(c.error)}</span><button class="btn small" type="button" data-act="chat-retry">다시 보내기</button></div>` : '';
   return items + wait + err;
 }
@@ -1269,10 +1318,13 @@ async function chatSend(text) {
 async function chatTurn() {
   const c = state.chat;
   if (!c || !currentTopic()) return;
-  c.loading = true; c.error = null; renderChat();
+  c.loading = true; c.error = null; c.partial = ''; renderChat();
   const started = performance.now();
+  const paint = onNextFrame(renderChat);
   try {
-    const r = await api.interview(chatPayload());
+    const r = await api.interview(chatPayload(), (p) => {
+      if (typeof p.reply === 'string' && p.reply !== c.partial && state.chat === c) { c.partial = p.reply; paint(); }
+    });
     track('ai_interview', 'turn', { status: 200, duration_ms: Math.round(performance.now() - started) });
     const { fresh, changes } = dgMutate(() => dgApplyAi(r));
     c.log.push({ role: 'ai', text: r.reply, choices: r.choices || [], changes });
@@ -1282,7 +1334,7 @@ async function chatTurn() {
     track('ai_interview', 'turn', { status: e.status || 500, duration_ms: Math.round(performance.now() - started) });
     c.error = friendlyError(e);
   }
-  c.loading = false;
+  c.loading = false; c.partial = '';
   renderChat();
   if ($('#dg-svg')) dgRender();
   $('#chat-input')?.focus({ preventScroll: true });
@@ -1344,23 +1396,33 @@ function reviewHtml() {
       <button class="btn small" type="button" data-act="ai-review" ${loading || state.busy ? 'disabled' : ''}>${loading ? '평가하는 중…' : r?.result ? '다시 평가받기' : 'AI 평가 받기'}</button>
     </div>`;
   let body = '';
-  if (loading) body = '<p class="ai-wait">글과 다이어그램을 읽고 있어요. 보통 20~40초 걸려요.</p>';
+  // 평가가 만들어지는 중이면 온 데까지(r.partial) 같은 모양으로 보여 준다
+  const x = r?.result || (loading && r.partial);
+  if (loading && !x) body = '<p class="ai-wait">글과 다이어그램을 읽고 있어요. 보통 20~40초 걸려요.</p>';
   else if (r?.error) body = `<p class="err" role="alert">${esc(r.error)}</p>`;
-  else if (r?.result) {
-    const x = r.result;
+  else if (x) {
+    const arr = (v) => (Array.isArray(v) ? v : []);
+    const num = (v) => (Number.isFinite(v) ? v : null);
+    const strs = arr(x.strengths).filter((s) => typeof s === 'string' && s);
+    const fixes = arr(x.improvements).filter((s) => typeof s === 'string' && s);
     const list = (items) => `<ul>${items.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>`;
     body = `
-      <div class="ai-score"><b class="mono">${x.score}</b><span>/ 100</span><p>${esc(x.summary)}</p></div>
-      <div class="ai-criteria">${x.criteria.map((c) => `
+      <div class="ai-score"><b class="mono">${num(x.score) ?? '–'}</b><span>/ 100</span><p>${esc(x.summary)}</p></div>
+      <div class="ai-criteria">${arr(x.criteria).filter((c) => c?.name).map((c) => `
         <div class="ai-crit">
-          <div class="ai-crit-head"><span>${esc(c.name)}</span><b class="mono">${c.score}<small>/10</small></b></div>
-          <div class="ai-bar" aria-hidden="true"><i style="width:${c.score * 10}%"></i></div>
+          <div class="ai-crit-head"><span>${esc(c.name)}</span><b class="mono">${num(c.score) ?? '–'}<small>/10</small></b></div>
+          <div class="ai-bar" aria-hidden="true"><i style="width:${(num(c.score) ?? 0) * 10}%"></i></div>
           <p>${esc(c.comment)}</p>
         </div>`).join('')}</div>
-      ${x.strengths.length ? `<div class="ai-list good"><h4>잘한 점</h4>${list(x.strengths)}</div>` : ''}
-      ${x.improvements.length ? `<div class="ai-list fix"><h4>더 좋아질 수 있는 점</h4>${list(x.improvements)}</div>` : ''}`;
+      ${strs.length ? `<div class="ai-list good"><h4>잘한 점</h4>${list(strs)}</div>` : ''}
+      ${fixes.length ? `<div class="ai-list fix"><h4>더 좋아질 수 있는 점</h4>${list(fixes)}</div>` : ''}`;
   }
-  return `<section class="ai-review" aria-live="polite">${head}${body}</section>`;
+  return `<section class="ai-review" aria-live="polite" aria-busy="${loading}">${head}${body}</section>`;
+}
+// 평가 칸만 다시 그린다 (스트리밍 중에 글쓰기 화면 전체를 다시 그리지 않도록)
+function renderReview() {
+  const el = $('.ai-review');
+  if (el) el.outerHTML = reviewHtml();
 }
 
 async function runReview() {
@@ -1379,7 +1441,11 @@ async function runReview() {
     let image = null;
     if (file) { const { blob } = await prepareImage(file, { max: 1400 }); image = await blobToDataURL(blob); }
     started = performance.now();
-    const result = await api.review({ topic: { title: topic.title, description: topic.description }, content, image });
+    const ask = state.review;
+    const paint = onNextFrame(renderReview);
+    const result = await api.review({ topic: { title: topic.title, description: topic.description }, content, image }, (p) => {
+      if (state.review === ask) { ask.partial = p; paint(); }
+    });
     track('ai_review', null, { status: 200, duration_ms: Math.round(performance.now() - started) });
     state.review = { result };
   } catch (e) {
@@ -2550,13 +2616,20 @@ function simExplainHtml(v) {
   if (!x) return '<div class="dg-sim-ai"><button class="btn small" type="button" data-dg-act="sim-explain"><span class="chip ai">AI</span>이 결과 해설 듣기</button></div>';
   if (x === 'loading') return '<div class="dg-sim-ai" role="status"><span class="spinner" aria-hidden="true"></span>AI가 결과를 읽고 있어요</div>';
   if (x.error) return `<div class="dg-sim-ai"><p class="err">${esc(x.error)}</p><button class="btn small" type="button" data-dg-act="sim-explain">다시 시도</button></div>`;
-  return `<div class="dg-sim-ai done"><h4><span class="chip ai">AI</span>해설</h4><p>${esc(x.summary)}</p>
-    ${x.points.length ? `<ul>${x.points.map((p) => `<li><b>${esc(p.title)}</b><span>${esc(p.body)}</span></li>`).join('')}</ul>` : ''}
-    <p class="ai-fig-note">가정값으로 계산한 결과를 AI가 풀어 쓴 참고용 해설이에요.</p></div>`;
+  // x.partial 이면 아직 만들어지는 중인 해설이다
+  const points = (Array.isArray(x.points) ? x.points : []).filter((p) => p && (p.title || p.body));
+  return `<div class="dg-sim-ai done" aria-busy="${!!x.partial}"><h4><span class="chip ai">AI</span>해설${x.partial ? '<span class="spinner" aria-hidden="true"></span>' : ''}</h4><p>${esc(x.summary)}</p>
+    ${points.length ? `<ul>${points.map((p) => `<li><b>${esc(p.title)}</b><span>${esc(p.body)}</span></li>`).join('')}</ul>` : ''}
+    ${x.partial ? '' : '<p class="ai-fig-note">가정값으로 계산한 결과를 AI가 풀어 쓴 참고용 해설이에요.</p>'}</div>`;
+}
+// 해설 칸만 다시 그린다 (스트리밍 중에 차트까지 다시 그리지 않도록)
+function simRenderExplain(v) {
+  const el = $(`${simHost(v).panel} .dg-sim-ai`);
+  if (el) el.outerHTML = simExplainHtml(v); else dgSimRenderPanel();
 }
 async function simExplain() {
   const v = dgView.sim;
-  if (!v || v.timer || v.explain === 'loading') return;
+  if (!v || v.timer || v.explain === 'loading' || v.explain?.partial) return;
   const topic = state.topics.find((t) => t.id === v.topicId);
   const d = simD(v), spofs = new Set(simSpofs(v.model).map((x) => x.id));
   const acc = v.acc, run = v.acc;
@@ -2575,7 +2648,10 @@ async function simExplain() {
   v.explain = 'loading'; dgSimRenderPanel();
   track('simulate', 'explain');
   try {
-    const r = await api.simExplain(payload);
+    const paint = onNextFrame(() => { if (dgView.sim === v && v.acc === run) simRenderExplain(v); });
+    const r = await api.simExplain(payload, (p) => {
+      if (dgView.sim === v && v.acc === run && typeof p.summary === 'string') { v.explain = { summary: p.summary, points: p.points, partial: true }; paint(); }
+    });
     if (dgView.sim === v && v.acc === run) v.explain = { summary: r.summary || '', points: r.points || [] };
   } catch (e) {
     if (dgView.sim === v && v.acc === run) v.explain = { error: e.status === 401 ? '닉네임을 정한 뒤에 쓸 수 있어요. 글을 올리거나 댓글을 달면 닉네임이 생겨요.' : friendlyError(e) };

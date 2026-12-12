@@ -5,6 +5,7 @@
    Vercel 환경 변수 ANTHROPIC_API_KEY 가 필요하고, 로그인(익명 포함)한 사용자만 부를 수 있다.
    ===================================================================== */
 import Anthropic from '@anthropic-ai/sdk';
+import { streamer, respond, createMessage } from './_stream.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://kqgxhfdwngmxyrkceprm.supabase.co';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtxZ3hoZmR3bmdteHlya2NlcHJtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI3MzA5NTYsImV4cCI6MjEwODMwNjk1Nn0.wcYYm2DjuXVUHm1knGYjZmOjlfMI0obbzx8lxWAZLfA';
@@ -169,14 +170,14 @@ function cleanDiagram(r) {
   return { nodes, edges };
 }
 
-async function ask({ system, schema, effort, content }) {
-  const response = await client.messages.create({
+async function ask({ system, schema, effort, content, onText }) {
+  const response = await createMessage(client, {
     model: 'claude-haiku-5-5',
     max_tokens: 16000,
     system,
     messages: [{ role: 'user', content }],
     output_config: { effort, format: { type: 'json_schema', schema } },
-  });
+  }, onText);
   if (response.stop_reason === 'refusal') throw fail(422, '이 대화에는 답하지 못했어요. 설계 이야기로 다시 적어 주세요.');
   if (response.stop_reason === 'max_tokens') throw fail(502, '답이 너무 길어져 끊겼어요. 다시 보내 주세요.');
   return JSON.parse(response.content.find((b) => b.type === 'text')?.text);
@@ -196,29 +197,30 @@ export default async function handler(req, res) {
     if (!title) return res.status(400).json({ error: '문제 정보가 필요해요.' });
     const transcript = parseMessages(body.messages);
     const diagram = parseDiagram(body.diagram);
+    const onText = streamer(req, res);
     const content = `<problem>\n<title>${title}</title>\n<description>${description}</description>\n</problem>\n\n<conversation>\n${transcript}\n</conversation>\n\n<diagram>\n${JSON.stringify(diagram)}\n</diagram>\n\n`;
 
     if (body.finish) {
-      const r = await ask({ system: FINISH_SYSTEM, schema: FINISH_SCHEMA, effort: 'low', content: content + '위 대화를 사용자의 설계 답안 글로 정리해 주세요.' });
+      const r = await ask({ system: FINISH_SYSTEM, schema: FINISH_SCHEMA, effort: 'low', content: content + '위 대화를 사용자의 설계 답안 글로 정리해 주세요.', onText });
       let text = str(r.content, 8000);
       // 제목이 빠졌으면 템플릿 순서대로 채워 둔다
       for (const s of SECTIONS) if (!text.includes(`## ${s}`)) text += `\n\n## ${s}\n`;
-      return res.status(200).json({ content: text.trim() + '\n' });
+      return respond(res, 200, { content: text.trim() + '\n' });
     }
 
-    const r = await ask({ system: TURN_SYSTEM, schema: TURN_SCHEMA, effort: 'low', content: content + '사용자의 마지막 답을 받아 다음 질문을 하고, 그림을 고쳐 주세요.' });
-    return res.status(200).json({
+    const r = await ask({ system: TURN_SYSTEM, schema: TURN_SCHEMA, effort: 'low', content: content + '사용자의 마지막 답을 받아 다음 질문을 하고, 그림을 고쳐 주세요.', onText });
+    return respond(res, 200, {
       reply: str(r.reply, 1200) || '조금 더 자세히 말씀해 주실 수 있나요?',
       choices: (r.choices || []).map((c) => str(c, 60)).filter(Boolean).slice(0, 3),
       ready: !!r.ready,
       ...cleanDiagram(r),
     });
   } catch (e) {
-    if (e.expose) return res.status(e.expose).json({ error: e.message });
-    if (e instanceof SyntaxError) return res.status(502).json({ error: '답을 읽지 못했어요. 다시 보내 주세요.' });
-    if (e instanceof Anthropic.RateLimitError) return res.status(429).json({ error: '요청이 몰리고 있어요. 잠시 뒤 다시 시도해 주세요.' });
-    if (e instanceof Anthropic.APIError) { console.error('anthropic', e.status, e.message); return res.status(502).json({ error: 'AI 서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' }); }
+    if (e.expose) return respond(res, e.expose, { error: e.message });
+    if (e instanceof SyntaxError) return respond(res, 502, { error: '답을 읽지 못했어요. 다시 보내 주세요.' });
+    if (e instanceof Anthropic.RateLimitError) return respond(res, 429, { error: '요청이 몰리고 있어요. 잠시 뒤 다시 시도해 주세요.' });
+    if (e instanceof Anthropic.APIError) { console.error('anthropic', e.status, e.message); return respond(res, 502, { error: 'AI 서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' }); }
     console.error(e);
-    return res.status(500).json({ error: '답하지 못했어요. 잠시 뒤 다시 시도해 주세요.' });
+    return respond(res, 500, { error: '답하지 못했어요. 잠시 뒤 다시 시도해 주세요.' });
   }
 }

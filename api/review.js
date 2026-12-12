@@ -9,6 +9,7 @@
    이때는 SUPABASE_SERVICE_ROLE_KEY 도 필요하다.
    ===================================================================== */
 import Anthropic from '@anthropic-ai/sdk';
+import { streamer, respond, createMessage } from './_stream.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://kqgxhfdwngmxyrkceprm.supabase.co';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtxZ3hoZmR3bmdteHlya2NlcHJtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI3MzA5NTYsImV4cCI6MjEwODMwNjk1Nn0.wcYYm2DjuXVUHm1knGYjZmOjlfMI0obbzx8lxWAZLfA';
@@ -109,7 +110,7 @@ async function db(path, { method = 'GET', body, prefer } = {}) {
 }
 const setPost = (id, row) => db(`posts?id=eq.${id}`, { method: 'PATCH', body: row });
 
-async function evaluate({ title, description, content, image }) {
+async function evaluate({ title, description, content, image, onText }) {
   const userContent = [];
   if (image) userContent.push({ type: 'image', source: image });
   userContent.push({
@@ -117,13 +118,13 @@ async function evaluate({ title, description, content, image }) {
     text: `<problem>\n<title>${title}</title>\n<description>${description}</description>\n</problem>\n\n<answer>\n${content}\n</answer>\n\n${image ? '첨부한 이미지는 이 답안의 아키텍처 다이어그램입니다.' : '다이어그램은 첨부하지 않았습니다 (선택 사항이라 평가에 넣지 않습니다).'}\n위 답안을 평가해 주세요.`,
   });
 
-  const response = await client.messages.create({
+  const response = await createMessage(client, {
     model: 'claude-haiku-5-5',
     max_tokens: 16000,
     system: SYSTEM,
     messages: [{ role: 'user', content: userContent }],
     output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
-  });
+  }, onText);
 
   if (response.stop_reason === 'refusal') throw fail(422, '이 답안은 평가하지 못했어요. 내용을 조금 바꿔 다시 시도해 주세요.');
   if (response.stop_reason === 'max_tokens') throw fail(502, '평가가 중간에 끊겼어요. 다시 시도해 주세요.');
@@ -203,12 +204,12 @@ export default async function handler(req, res) {
     const content = str(body.content, LIMITS.content);
     if (!title || !content) return res.status(400).json({ error: '문제와 설계 내용이 필요해요.' });
     const image = parseImage(body.image);
-    return res.status(200).json(await evaluate({ title, description, content, image }));
+    return respond(res, 200, await evaluate({ title, description, content, image, onText: streamer(req, res) }));
   } catch (e) {
-    if (e.expose) return res.status(e.expose).json({ error: e.message });
-    if (e instanceof Anthropic.RateLimitError) return res.status(429).json({ error: '평가 요청이 몰리고 있어요. 잠시 뒤 다시 시도해 주세요.' });
-    if (e instanceof Anthropic.APIError) { console.error('anthropic', e.status, e.message); return res.status(502).json({ error: 'AI 평가 서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' }); }
+    if (e.expose) return respond(res, e.expose, { error: e.message });
+    if (e instanceof Anthropic.RateLimitError) return respond(res, 429, { error: '평가 요청이 몰리고 있어요. 잠시 뒤 다시 시도해 주세요.' });
+    if (e instanceof Anthropic.APIError) { console.error('anthropic', e.status, e.message); return respond(res, 502, { error: 'AI 평가 서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' }); }
     console.error(e);
-    return res.status(500).json({ error: '평가하지 못했어요. 잠시 뒤 다시 시도해 주세요.' });
+    return respond(res, 500, { error: '평가하지 못했어요. 잠시 뒤 다시 시도해 주세요.' });
   }
 }

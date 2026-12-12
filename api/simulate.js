@@ -9,6 +9,7 @@
    Vercel 환경 변수 ANTHROPIC_API_KEY, SUPABASE_SERVICE_ROLE_KEY 가 필요하다.
    ===================================================================== */
 import Anthropic from '@anthropic-ai/sdk';
+import { streamer, respond, createMessage } from './_stream.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://kqgxhfdwngmxyrkceprm.supabase.co';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtxZ3hoZmR3bmdteHlya2NlcHJtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI3MzA5NTYsImV4cCI6MjEwODMwNjk1Nn0.wcYYm2DjuXVUHm1knGYjZmOjlfMI0obbzx8lxWAZLfA';
@@ -112,14 +113,14 @@ async function verifyUser(req) {
   return user?.id ? user : null;
 }
 
-async function ask({ system, schema, content, maxTokens }) {
-  const response = await client.messages.create({
+async function ask({ system, schema, content, maxTokens, onText }) {
+  const response = await createMessage(client, {
     model: 'claude-haiku-5-5',
     max_tokens: maxTokens,
     system,
     messages: [{ role: 'user', content }],
     output_config: { effort: 'low', format: { type: 'json_schema', schema } },
-  });
+  }, onText);
   if (response.stop_reason === 'refusal') throw fail(422, '이 내용에는 답하지 못했어요.');
   if (response.stop_reason === 'max_tokens') throw fail(502, '답이 너무 길어져 끊겼어요. 다시 시도해 주세요.');
   return JSON.parse(response.content.find((b) => b.type === 'text')?.text);
@@ -219,8 +220,8 @@ async function explain(req, res) {
   const content = `<problem>\n<title>${title}</title>\n<description>${str(body.topic?.description, LIMITS.description)}</description>\n</problem>\n\n`
     + `<diagram>\n${JSON.stringify({ nodes, edges })}\n</diagram>\n\n<scenario>${scenarioText}</scenario>\n\n<result>\n${JSON.stringify(result)}\n</result>\n\n`
     + '이 결과를 이 설계에 맞춰 풀어 주세요.';
-  const r = await ask({ system: EXPLAIN_SYSTEM, schema: EXPLAIN_SCHEMA, content, maxTokens: 8000 });
-  return res.status(200).json({
+  const r = await ask({ system: EXPLAIN_SYSTEM, schema: EXPLAIN_SCHEMA, content, maxTokens: 8000, onText: streamer(req, res) });
+  return respond(res, 200, {
     summary: str(r.summary, 600),
     points: (r.points || []).slice(0, 4).map((p) => ({ title: str(p.title, 60), body: str(p.body, 400) })).filter((p) => p.title || p.body),
   });
@@ -234,11 +235,11 @@ export default async function handler(req, res) {
     if (req.body?.mode === 'explain') return await explain(req, res);
     return res.status(400).json({ error: '알 수 없는 요청이에요.' });
   } catch (e) {
-    if (e.expose) return res.status(e.expose).json({ error: e.message });
-    if (e instanceof SyntaxError) return res.status(502).json({ error: '답을 읽지 못했어요. 다시 시도해 주세요.' });
-    if (e instanceof Anthropic.RateLimitError) return res.status(429).json({ error: '요청이 몰리고 있어요. 잠시 뒤 다시 시도해 주세요.' });
-    if (e instanceof Anthropic.APIError) { console.error('anthropic', e.status, e.message); return res.status(502).json({ error: 'AI 서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' }); }
+    if (e.expose) return respond(res, e.expose, { error: e.message });
+    if (e instanceof SyntaxError) return respond(res, 502, { error: '답을 읽지 못했어요. 다시 시도해 주세요.' });
+    if (e instanceof Anthropic.RateLimitError) return respond(res, 429, { error: '요청이 몰리고 있어요. 잠시 뒤 다시 시도해 주세요.' });
+    if (e instanceof Anthropic.APIError) { console.error('anthropic', e.status, e.message); return respond(res, 502, { error: 'AI 서버에 문제가 생겼어요. 잠시 뒤 다시 시도해 주세요.' }); }
     console.error(e);
-    return res.status(500).json({ error: '답하지 못했어요. 잠시 뒤 다시 시도해 주세요.' });
+    return respond(res, 500, { error: '답하지 못했어요. 잠시 뒤 다시 시도해 주세요.' });
   }
 }
